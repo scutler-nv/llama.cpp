@@ -525,29 +525,63 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
     return true;
 }
 
+struct rpc_payload {
+    const void * data = nullptr;
+    size_t size       = 0;
+    size_t n_copies   = 1;
+    size_t stride     = 0;
+
+    bool send(const socket_ptr & sock) const {
+        if (size == 0) {
+            return true;
+        }
+        if (n_copies == 1 || stride == size) {
+            return sock->send_data(data, size*n_copies);
+        }
+
+        // Pack short rows in bounded batches and send large rows directly from the source.
+        constexpr size_t max_batch_size = 256*1024;
+        const size_t rows = std::max<size_t>(1, std::min(n_copies, max_batch_size/size));
+        std::vector<uint8_t> buf(rows > 1 ? rows*size : 0);
+        for (size_t i = 0; i < n_copies; ) {
+            const size_t n = std::min(rows, n_copies - i);
+            const uint8_t * src = (const uint8_t *) data + i*stride;
+            if (n > 1) {
+                for (size_t j = 0; j < n; ++j) {
+                    memcpy(buf.data() + j*size, src + j*stride, size);
+                }
+                src = buf.data();
+            }
+            if (!sock->send_data(src, n*size)) {
+                return false;
+            }
+            i += n;
+        }
+        return true;
+    }
+};
+
 // RPC request : | rpc_cmd (1 byte) | request_size (8 bytes) | request_data (request_size bytes) |
 // request_data is input followed by an optional payload, so large data does not need to be copied into input
 // No response
-static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
+static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const rpc_payload & payload = {}) {
+    if (payload.n_copies == 0 || payload.size > (SIZE_MAX - input_size)/payload.n_copies ||
+            (payload.n_copies > 1 && payload.stride > (SIZE_MAX - payload.size)/(payload.n_copies - 1))) {
+        return false;
+    }
+
     uint8_t cmd_byte = cmd;
     if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
         return false;
     }
-    const size_t request_size = input_size + payload_size;
+    const size_t request_size = input_size + payload.size*payload.n_copies;
     if (!sock->send_data(&request_size, sizeof(request_size))) {
         return false;
     }
     if (!sock->send_data(input, input_size)) {
         return false;
     }
-    if (payload_size > 0 && !sock->send_data(payload, payload_size)) {
-        return false;
-    }
-    return sock->flush();
-}
-
-static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size) {
-    return send_rpc_cmd_payload(sock, cmd, input, input_size, nullptr, 0);
+    return payload.send(sock) && sock->flush();
 }
 
 // RPC request : | rpc_cmd (1 byte) | request_size (8 bytes) | request_data (request_size bytes) |
@@ -665,7 +699,7 @@ public:
     rpc_dispatcher() {
     }
 
-    void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size);
+    void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, rpc_payload payload, void * output, size_t output_size);
     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output = nullptr, size_t output_size = 0);
 
     // sends the request of `cmd` and waits for the response, if the command has one
@@ -675,11 +709,11 @@ public:
         using rsp_t = typename rpc_msg_types<cmd>::rsp;
         auto input = std::make_shared<req_t>(request);
         if constexpr (std::is_void_v<rsp_t>) {
-            send(cmd, input, sizeof(req_t), nullptr, 0, nullptr, 0);
+            send(cmd, input, sizeof(req_t), {}, nullptr, 0);
         } else {
             static_assert(std::is_trivially_copyable_v<rsp_t>, "variable-size responses are read into caller memory with send()");
             rsp_t response = {};
-            send(cmd, input, sizeof(req_t), nullptr, 0, &response, sizeof(response));
+            send(cmd, input, sizeof(req_t), {}, &response, sizeof(response));
             return response;
         }
     }
@@ -722,8 +756,7 @@ private:
         size_t                        input_size;
         void                        * output;
         size_t                        output_size;
-        const void                  * payload      = nullptr;
-        size_t                        payload_size = 0;
+        rpc_payload                   payload;
         std::promise<void>            completion;
     };
     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
@@ -752,7 +785,7 @@ static void rpc_dispatcher_trampoline(rpc_dispatcher * dispatcher)
     dispatcher->work();
 }
 
-void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size) {
+void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, rpc_payload payload, void * output, size_t output_size) {
     auto msg = std::make_shared<rpc_msg>();
     msg->cmd = cmd;
     msg->input = std::move(input);
@@ -760,7 +793,6 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
     msg->output = output;
     msg->output_size = output_size;
     msg->payload = payload;
-    msg->payload_size = payload_size;
     GGML_ASSERT(queue.push(msg));
     auto future = msg->completion.get_future();
     future.wait();
@@ -874,7 +906,7 @@ void rpc_dispatcher::work() {
                 bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
                 RPC_STATUS_ASSERT(status);
             } else {
-                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload);
                 RPC_STATUS_ASSERT(status);
             }
             if (trace) {
@@ -1059,7 +1091,7 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
     }
     // | rpc_msg_set_tensor_req | data (size bytes) |
     auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
-    ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
+    ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), { data, size }, nullptr, 0);
 }
 
 static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
@@ -1067,13 +1099,8 @@ static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, 
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s, n_copies: %zu, stride: %zu\n", __func__,
              rpc_log_format_tensor(tensor).c_str(), offset, rpc_log_format_size(size).c_str(), n_copies, stride_tensor);
-    // | rpc_msg_tensor_2d_req | data (size * n_copies bytes) |
-    rpc_writer writer(sizeof(rpc_msg_tensor_2d_req) + size*n_copies);
-    writer.write(rpc_msg_tensor_2d_req{ serialize_tensor(tensor), offset, size, n_copies, stride_tensor });
-    for (size_t i = 0; i < n_copies; i++) {
-        writer.write_bytes((const char *) data + i*stride_data, size);
-    }
-    ctx->dispatcher->send(RPC_CMD_SET_TENSOR_2D, writer.data(), writer.size(), nullptr, 0, nullptr, 0);
+    auto request = std::make_shared<rpc_msg_tensor_2d_req>(rpc_msg_tensor_2d_req{ serialize_tensor(tensor), offset, size, n_copies, stride_tensor });
+    ctx->dispatcher->send(RPC_CMD_SET_TENSOR_2D, request, sizeof(*request), { data, size, n_copies, stride_data }, nullptr, 0);
 }
 
 static void ggml_backend_rpc_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data,
@@ -1088,10 +1115,10 @@ static void ggml_backend_rpc_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, 
     request->n_copies = n_copies;
     request->stride   = stride_tensor;
     if (stride_data == size) {
-        ctx->dispatcher->send(RPC_CMD_GET_TENSOR_2D, request, sizeof(*request), nullptr, 0, data, size*n_copies);
+        ctx->dispatcher->send(RPC_CMD_GET_TENSOR_2D, request, sizeof(*request), {}, data, size*n_copies);
     } else {
         std::vector<uint8_t> packed(size*n_copies);
-        ctx->dispatcher->send(RPC_CMD_GET_TENSOR_2D, request, sizeof(*request), nullptr, 0, packed.data(), packed.size());
+        ctx->dispatcher->send(RPC_CMD_GET_TENSOR_2D, request, sizeof(*request), {}, packed.data(), packed.size());
         for (size_t i = 0; i < n_copies; i++) {
             memcpy((char *)data + i*stride_data, packed.data() + i*size, size);
         }
@@ -1106,7 +1133,7 @@ static void ggml_backend_rpc_buffer_get_tensor(ggml_backend_buffer_t buffer, con
     request->tensor = serialize_tensor(tensor);
     request->offset = offset;
     request->size = size;
-    ctx->dispatcher->send(RPC_CMD_GET_TENSOR, request, sizeof(*request), nullptr, 0, data, size);
+    ctx->dispatcher->send(RPC_CMD_GET_TENSOR, request, sizeof(*request), {}, data, size);
 }
 
 static bool ggml_backend_rpc_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
@@ -3036,7 +3063,7 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
 
     rpc_writer writer = serialize_graph(ctx->device, graph, dispatcher.get());
     std::vector<uint8_t> response(graph->n_nodes);
-    dispatcher->send(RPC_CMD_SUPPORTS_OP_BATCH, writer.data(), writer.size(), nullptr, 0, response.data(), response.size());
+    dispatcher->send(RPC_CMD_SUPPORTS_OP_BATCH, writer.data(), writer.size(), {}, response.data(), response.size());
 
     std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
     for (int i = 0; i < graph->n_nodes; i++) {
@@ -3332,7 +3359,7 @@ static uint32_t ggml_backend_rpc_get_device_count(const char * endpoint) {
         return 0;
     }
     rpc_msg_device_count_rsp response;
-    dispatcher->send(RPC_CMD_DEVICE_COUNT, nullptr, 0, nullptr, 0, &response, sizeof(response));
+    dispatcher->send(RPC_CMD_DEVICE_COUNT, nullptr, 0, {}, &response, sizeof(response));
     return response.device_count;
 }
 
